@@ -1,0 +1,894 @@
+#!/usr/bin/env python3
+"""
+LUAR KATANA - motor do mini antivírus (usado pela linha de comando e pela interface).
+
+FASE 1 - Varredura geral
+  * Arquivos soltos: hash SHA-256 conhecido (hashes_maliciosos.txt) + heurística.
+  * APK/JAR: abre o pacote e examina cada arquivo de DENTRO (hash + nomes suspeitos
+    + executável escondido). O pacote em si NÃO é tratado como infectado; só o
+    arquivo interno contaminado.
+
+DETECÇÃO DE MINERADORES E ESPIÕES (fases 1 e 2)
+  * Mineradores de criptomoeda: nomes conhecidos (xmrig...), protocolo Stratum, pools,
+    algoritmos (CryptoNight/RandomX), mineradores de navegador (JavaScript) e processos
+    rodando agora. Conexões para portas típicas de pool saem como ATENÇÃO.
+  * Espiões: keylogger, ladrão de senhas/cookies do navegador, envio de dados por bot do
+    Telegram / webhook do Discord, captura de tela, e (em APK) excesso de permissões
+    de espionagem (SMS, microfone, localização...) -> sempre como indício fraco.
+
+OUTROS VÍRUS (fase 1 e 2)
+  * Ransomware: mensagem/nota de resgate, apagar backups e cópias de sombra, desativar a
+    recuperação do Windows, nomes conhecidos (WannaCry, LockBit...) e muitos arquivos já
+    com extensão de "criptografado" (.locked, .wncry...).
+  * Trojans/backdoors/RATs: shell reverso, netcat entregando shell, Metasploit/Meterpreter,
+    Cobalt Strike, njRAT, AsyncRAT, ladrões de dados conhecidos.
+  * Roubo de credenciais (Mimikatz, dump do LSASS), baixadores (certutil, bitsadmin, mshta,
+    regsvr32, PowerShell que baixa e executa), evasão (desligar Defender/antivírus) e
+    worms de pendrive (autorun.inf). Scripts .hta/.wsf/.vbe/.jse e atalhos .lnk também.
+  * Arquivo de teste EICAR (inofensivo) é reconhecido: serve para provar que funciona.
+
+FASE 2 - Caça aos arquivos do vírus
+  * Soltos: mesma pasta, mesma janela de tempo, cópias idênticas.
+  * Dentro de APK: os vizinhos do arquivo contaminado (mesma pasta interna).
+  Tudo passa por análise de conteúdo mais funda.
+
+QUARENTENA (--quarentena)
+  * Script (.ps1 .bat .cmd .vbs .js .sh .py .hta .wsf): DESINFETADO. Só as linhas maliciosas são
+    removidas e o resto do arquivo é mantido; o original vai para a quarentena como backup.
+    Se o arquivo inteiro é o vírus (ou sobraria quase nada), ele é movido inteiro.
+    (--sem-desinfetar desliga isso.)
+  * Outros arquivos soltos (.exe, .dll...): movidos inteiros para a quarentena. Um programa
+    infectado não dá para "consertar" aqui: reinstale a partir da fonte original.
+  * Dentro de APK: só o arquivo contaminado é extraído para a quarentena e removido
+    do pacote. O APK original é guardado como backup.
+    OBS: mexer num APK invalida a assinatura dele; para instalar de novo ele precisa
+    ser reassinado. Indícios fracos (só padrões de código) são apenas relatados.
+
+Uso:
+  python luar_katana.py CAMINHO
+  python luar_katana.py CAMINHO --quarentena --janela 30
+"""
+
+import argparse
+import hashlib
+import math
+import re
+import shutil
+import subprocess
+import sys
+import time
+import zipfile
+from collections import Counter, defaultdict
+from pathlib import Path, PurePosixPath
+
+# Caminhos ancorados na pasta do script: funcionam de qualquer pasta de onde você rodar.
+BASE = Path(__file__).resolve().parent
+ARQUIVO_HASHES = BASE / "hashes_maliciosos.txt"
+PASTA_QUARENTENA = BASE / "quarentena_luar_katana"
+
+COMPACTADOS = {".apk", ".jar"}          # pacotes que são abertos por dentro
+EXT_CONTEUDO = {".exe", ".dll", ".scr", ".bat", ".cmd", ".vbs", ".js", ".ps1", ".sh",
+                ".py", ".dex", ".so", ".sys", ".com", ".pif", ".lnk", ".hta", ".wsf", ".vbe", ".jse"}   # tipos cujo conteúdo é examinado na fase 1
+LIMITE_LEITURA = 16 * 1024 * 1024       # bytes lidos por arquivo na análise de conteúdo
+LIMITE_ENTRADA = 200 * 1024 * 1024      # ignora entradas gigantes (proteção contra zip bomb)
+
+EXT_PERIGOSAS = {
+    ".exe", ".scr", ".bat", ".cmd", ".vbs", ".js", ".jar",
+    ".ps1", ".msi", ".com", ".pif", ".lnk", ".dll", ".sys", ".hta", ".wsf", ".vbe", ".jse",
+}
+EXT_ISCA = {
+    ".jpg", ".jpeg", ".png", ".gif", ".pdf", ".doc", ".docx",
+    ".xls", ".xlsx", ".txt", ".mp3", ".mp4", ".zip",
+}
+PASTAS_SUSPEITAS = {"temp", "tmp", "downloads", "appdata"}
+
+# Indícios FORTES (típicos de malware)
+PADROES_SUSPEITOS = [
+    (rb"powershell(\.exe)?\s+.*-enc", "PowerShell com comando codificado"),
+    (rb"FromBase64String", "decodifica Base64 em tempo de execução"),
+    (rb"CreateRemoteThread", "injeção de código em outro processo"),
+    (rb"VirtualAllocEx", "alocação de memória em outro processo"),
+    (rb"WriteProcessMemory", "escrita na memória de outro processo"),
+    (rb"CurrentVersion\\Run", "persistência no registro (inicia com o Windows)"),
+    (rb"schtasks\s+/create", "cria tarefa agendada (persistência)"),
+    (rb"vssadmin\s+delete\s+shadows", "apaga cópias de sombra (típico de ransomware)"),
+    (rb"cmd(\.exe)?\s+/c\s+.*(del|rd)\s", "apaga arquivos via cmd"),
+]
+# Indícios FRACOS (apps legítimos também usam; só são relatados, nunca removidos sozinhos)
+PADROES_ANDROID = [
+    (rb"DexClassLoader", "carrega código externo em tempo de execução"),
+    (rb"/system/(x?bin)/su", "procura acesso root (su)"),
+    (rb"sendTextMessage", "envia SMS por código"),
+    (rb"pm install", "instala outros apps por comando"),
+]
+
+
+# ------------------------------------------------- mineradores e espiões
+NOMES_MINERADORES = (
+    "xmrig", "cpuminer", "minerd", "nbminer", "phoenixminer", "ethminer", "lolminer",
+    "cgminer", "bfgminer", "nicehash", "minergate", "coinhive", "cryptonight",
+    "claymore", "gminer", "teamredminer", "srbminer",
+)
+PORTAS_POOL = {"3333", "7777", "14444", "14433"}
+TEXTO_PURO = {".txt", ".md", ".log", ".csv", ".rtf"}
+
+MINERADORES_FORTES = [
+    (rb"stratum\+(tcp|ssl|tls)://", "[minerador] conecta em pool de mineração (Stratum)"),
+    (rb"mining\.(subscribe|authorize)", "[minerador] fala o protocolo de pool de mineração"),
+    (rb"cryptonight|randomx", "[minerador] algoritmo de mineração (CryptoNight/RandomX)"),
+    (rb"donate-level", "[minerador] opção típica do XMRig"),
+    (rb"xmrig|cpuminer|nbminer|ethminer", "[minerador] nome de minerador conhecido no conteúdo"),
+    (rb"coin-?hive|cryptoloot|webminerpool|jsecoin", "[minerador] minerador de navegador (JavaScript)"),
+    (rb"(nanopool|2miners|f2pool|minexmr|supportxmr|moneroocean|hashvault|ethermine|minergate|unmineable)"
+     rb"\.(org|com|io|net|to|xyz)", "[minerador] endereço de pool de mineração"),
+]
+CARTEIRA_MONERO = rb"\b4[0-9AB][1-9A-HJ-NP-Za-km-z]{93}\b"
+
+KEYLOG_APIS = ("GetAsyncKeyState", "SetWindowsHookEx", "GetKeyboardState", "GetRawInputData")
+TELA_APIS = ("BitBlt", "CopyFromScreen", "PrintWindow")
+NAVEGADOR_ARQS = ("Login Data", "logins.json", "key4.db", "Local State", "Web Data", "Cookies")
+EXFIL = rb"api\.telegram\.org/bot|discord(app)?\.com/api/webhooks"
+PERMISSOES_ESPIAO = (
+    "READ_SMS", "RECEIVE_SMS", "SEND_SMS", "READ_CALL_LOG", "RECORD_AUDIO", "READ_CONTACTS",
+    "ACCESS_FINE_LOCATION", "CAMERA", "BIND_ACCESSIBILITY_SERVICE", "BIND_DEVICE_ADMIN",
+)
+
+# ------------------------------------------------- outros vírus (ransomware, trojans, worms...)
+NOMES_MALWARE = (
+    "mimikatz", "meterpreter", "njrat", "asyncrat", "darkcomet", "nanocore", "remcos",
+    "wannacry", "wannacrypt", "wncry", "lockbit", "cobaltstrike", "lokibot", "azorult", "agenttesla",
+)
+PORTAS_BACKDOOR = {"4444", "31337", "12345", "1604"}   # Metasploit padrão, Back Orifice, NetBus...
+EXT_RANSOMWARE = {".locked", ".crypted", ".lockbit", ".wncry", ".wnry", ".ryk", ".conti", ".djvu",
+                  ".cerber", ".locky", ".zepto", ".crysis", ".dharma", ".phobos", ".akira", ".blackcat"}
+NOTAS_RESGATE = ("how_to_decrypt", "how to decrypt", "decrypt_instruction", "readme_to_decrypt",
+                 "restore_my_files", "recover_your_files", "how_to_recover", "open_me_to_decrypt")
+NOTAS_RESGATE_EXATAS = {"_readme.txt", "!!!_read_me!!!.txt", "@please_read_me@.txt", "!please read me!.txt"}
+
+# Indícios FORTES: combinações específicas de malware (texto/comandos que quase só malware usa)
+MALWARE_FORTES = [
+    # --- ransomware
+    (rb"your (personal )?(files|data|documents)( have been| are| were)? (encrypted|locked)",
+     "[ransomware] mensagem de resgate (arquivos criptografados)"),
+    (rb"(pay|send|transfer).{0,80}(bitcoin|btc|monero|xmr).{0,160}(decrypt|restore|recover)",
+     "[ransomware] pede resgate em criptomoeda para devolver arquivos"),
+    (rb"wbadmin\s+delete\s+(catalog|systemstatebackup|backup)", "[ransomware] apaga backups do Windows"),
+    (rb"wmic\s+shadowcopy\s+delete", "[ransomware] apaga cópias de sombra (WMIC)"),
+    (rb"bcdedit.{0,60}(recoveryenabled\s+no|bootstatuspolicy\s+ignoreallfailures)",
+     "[ransomware] desativa a recuperação do Windows"),
+    (rb"\b(wannacry|wannacrypt0?r?|wncry|lockbit|notpetya)\b", "[ransomware] nome de ransomware conhecido"),
+    # --- backdoor / acesso remoto malicioso
+    (rb"bash\s+-i\s*>&?\s*/dev/tcp/", "[backdoor] shell reverso (bash /dev/tcp)"),
+    (rb"\bnc(at)?(\.exe)?\s+(-\w*e\w*|--exec)\s+[^\s]*(sh|cmd)", "[backdoor] netcat entregando um shell"),
+    (rb"pty\.spawn\(\s*[\x27\x22]/bin/(ba)?sh", "[backdoor] shell reverso em Python"),
+    (rb"meterpreter|msfvenom|metasploit", "[backdoor] Metasploit/Meterpreter"),
+    (rb"cobalt\s?strike", "[backdoor] Cobalt Strike"),
+    (rb"\b(njrat|asyncrat|darkcomet|nanocore|remcosrat|quasarrat|xworm)\b", "[trojan] nome de RAT conhecido"),
+    (rb"\b(lokibot|azorult|agent\s?tesla|redline\s?stealer|vidar\s?stealer|raccoon\s?stealer)\b",
+     "[trojan] nome de ladrão de dados conhecido"),
+    # --- roubo de credenciais
+    (rb"mimikatz|sekurlsa::|lsadump::", "[roubo de credenciais] Mimikatz"),
+    (rb"(?s)lsass.{0,300}MiniDumpWriteDump|MiniDumpWriteDump.{0,300}lsass",
+     "[roubo de credenciais] despeja a memória do LSASS"),
+    # --- baixadores / droppers
+    (rb"certutil(\.exe)?\s+.*-urlcache", "[downloader] baixa arquivo com certutil"),
+    (rb"bitsadmin(\.exe)?\s+.*/transfer", "[downloader] baixa arquivo com bitsadmin"),
+    (rb"(iex|invoke-expression)\s*\(?.{0,60}downloadstring|downloadstring\(.{0,200}\)\s*\|\s*iex",
+     "[downloader] baixa e executa script da internet (PowerShell)"),
+    (rb"mshta(\.exe)?\s+(https?:|vbscript:|javascript:)", "[downloader] mshta executando código remoto"),
+    (rb"regsvr32(\.exe)?\s+.*(/i:https?:|scrobj\.dll)", "[downloader] regsvr32 executando código remoto"),
+    (rb"rundll32(\.exe)?\s+javascript:", "[downloader] rundll32 executando JavaScript"),
+    # --- evasão (desligar a defesa)
+    (rb"set-mppreference\s+.*-disable(realtimemonitoring|ioavprotection|behaviormonitoring|scriptscanning)",
+     "[evasão] desliga o Windows Defender"),
+    (rb"taskkill.{0,40}(msmpeng|msseces|mbam|avp\.exe|avgnt|avastsvc)", "[evasão] encerra processo de antivírus"),
+    (rb"\bsc(\.exe)?\s+(stop|config)\s+(windefend|wscsvc|sense)\b", "[evasão] desliga serviço de segurança do Windows"),
+    # --- worm / pendrive
+    (rb"(?s)\[autorun\].{0,200}?open\s*=", "[worm] autorun.inf que abre programa sozinho"),
+    # --- arquivo de teste (inofensivo)
+    (rb"eicar-standard-antivirus-test-file", "[teste] arquivo de teste EICAR (inofensivo: prova que o antivírus funciona)"),
+]
+# Indícios FRACOS: usos legítimos existem; só são relatados (APK/JAR, fase 2), nunca removidos sozinhos
+MALWARE_FRACOS = [
+    (rb"__eventfilter|commandlineeventconsumer", "[persistência?] assinatura de evento WMI"),
+    (rb"image file execution options", "[persistência?] mexe em Image File Execution Options"),
+    (rb"currentversion\\winlogon", "[persistência?] mexe no Winlogon"),
+    (rb"currentversion\\runonce", "[persistência?] RunOnce no registro"),
+    (rb"disableantispyware|disablerealtimemonitoring", "[evasão?] opção que desliga o Defender"),
+    (rb"\\\\admin\$|\\\\c\$\\", "[worm?] acessa compartilhamentos administrativos de outros PCs"),
+    (rb"(chr\(\d+\)\s*&\s*){8,}", "[ofuscação?] texto montado com Chr() (típico de script malicioso)"),
+    (rb"eval\(\s*(unescape|atob|string\.fromcharcode)", "[ofuscação?] eval de texto decodificado"),
+    (rb"[A-Za-z0-9+/]{600,}={0,2}", "[ofuscação?] bloco Base64 gigante (possível carga escondida)"),
+]
+_TAG_FORTE = re.compile(r"^\[[^\]?]+\]")
+
+
+def _compilar(lista):
+    """Padrões escritos para texto em minúsculas (10x mais rápido que re.IGNORECASE em arquivo grande)."""
+    return [(re.compile(rx.lower()), d) for rx, d in lista]
+
+
+def tag_forte(motivo: str) -> bool:
+    """'[ransomware] ...' é forte; '[espião?] ...' (com ?) é só indício."""
+    return bool(_TAG_FORTE.match(motivo))
+
+
+def _parece_utf16(dados: bytes) -> bool:
+    return dados[:2] == b"\xff\xfe" or (len(dados) < 2_000_000 and dados[1:2] == b"\x00" and dados[:2] != b"MZ")
+
+
+# descrições dos indícios fortes, para decidir o que é "perigoso" no resumo final
+DESCRICOES_FORTES = {d for _, d in PADROES_SUSPEITOS}
+
+
+def _tem(dados: bytes, texto: str) -> bool:
+    """Procura o texto em ASCII e em UTF-16 (como aparece em manifestos/executáveis)."""
+    return texto.encode() in dados or texto.encode("utf-16le") in dados
+
+
+def detectar_espiao(dados: bytes) -> tuple[list[str], list[str]]:
+    """Devolve (indícios fortes, indícios fracos) de software espião."""
+    fortes, fracos = [], []
+    exfil = re.search(EXFIL, dados, re.IGNORECASE) is not None
+    teclas = [t for t in KEYLOG_APIS if _tem(dados, t)]
+    nav = [t for t in NAVEGADOR_ARQS if _tem(dados, t)]
+    tela = any(_tem(dados, t) for t in TELA_APIS)
+
+    if len(teclas) >= 2 and (exfil or _tem(dados, "GetForegroundWindow")):
+        fortes.append("[espião] keylogger (captura teclas e a janela ativa)")
+    elif teclas:
+        fracos.append("[espião?] usa APIs de captura de teclado")
+
+    if len(nav) >= 3 or (nav and exfil):
+        fortes.append("[espião] mexe em senhas/cookies do navegador")
+    elif len(nav) >= 2:
+        fracos.append("[espião?] referencia arquivos de senhas do navegador")
+
+    if tela and exfil:
+        fortes.append("[espião] captura a tela e envia por Telegram/Discord")
+    elif exfil:
+        fracos.append("[espião?] envia dados por bot do Telegram / webhook do Discord")
+    return fortes, fracos
+
+
+def permissoes_espias(dados: bytes) -> list[str]:
+    return [p for p in PERMISSOES_ESPIAO if _tem(dados, "android.permission." + p)]
+
+
+def conteudo_forte(caminho: Path) -> list[str]:
+    """Indícios fortes (malware, minerador, espião) no conteúdo de um arquivo solto."""
+    try:
+        with caminho.open("rb") as f:
+            dados = f.read(LIMITE_LEITURA)
+    except OSError:
+        return []
+    return padroes_em_bytes(dados)[0]
+
+
+def _rodar(cmd: list[str]) -> str:
+    extra = {"creationflags": 0x08000000} if sys.platform.startswith("win") else {}  # sem janela preta
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, errors="ignore",
+                              timeout=20, **extra).stdout
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def processos_suspeitos() -> list[tuple[str, str]]:
+    """Processos rodando agora com nome de minerador conhecido."""
+    if sys.platform.startswith("win"):
+        saida = _rodar(["tasklist", "/fo", "csv", "/nh"])
+        nomes = [l.split('","')[0].strip('"') for l in saida.splitlines() if l.strip()]
+    else:
+        saida = _rodar(["ps", "-eo", "comm="])
+        nomes = [l.strip() for l in saida.splitlines() if l.strip()]
+    achados, vistos = [], set()
+    for n in nomes:
+        b = n.lower()
+        if b in vistos:
+            continue
+        if any(m in b for m in NOMES_MINERADORES):
+            achados.append((n, "minerador de criptomoeda em execução"))
+        elif any(m in b for m in NOMES_MALWARE):
+            achados.append((n, "malware/ferramenta de invasão conhecido em execução"))
+        else:
+            continue
+        vistos.add(b)
+    return achados
+
+
+def conexoes_suspeitas() -> list[str]:
+    """Conexões ativas para portas típicas de pool de mineração (indício fraco)."""
+    res = set()
+    for linha in _rodar(["netstat", "-n"]).splitlines():
+        up = linha.upper()
+        if "ESTABLISHED" not in up and "ESTABELECID" not in up:
+            continue
+        enderecos = [t for t in linha.split() if re.search(r":\d+$", t)]
+        if len(enderecos) >= 2:
+            porta = enderecos[1].rsplit(":", 1)[1]
+            if porta in PORTAS_POOL:
+                res.add(f"conexão ativa para {enderecos[1]} (porta típica de pool de mineração; confira qual programa usa)")
+            elif porta in PORTAS_BACKDOOR:
+                res.add(f"conexão ativa para {enderecos[1]} (porta típica de backdoor/Metasploit; confira qual programa usa)")
+    return sorted(res)
+
+
+# ----------------------------------------------------------------- utilidades
+def carregar_hashes() -> set[str]:
+    if not ARQUIVO_HASHES.exists():
+        return set()
+    linhas = ARQUIVO_HASHES.read_text(encoding="utf-8").splitlines()
+    return {l.strip().lower() for l in linhas if l.strip() and not l.startswith("#")}
+
+
+def sha256(caminho: Path) -> str | None:
+    h = hashlib.sha256()
+    try:
+        with caminho.open("rb") as f:
+            for bloco in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(bloco)
+    except OSError:
+        return None
+    return h.hexdigest()
+
+
+def entropia(dados: bytes) -> float:
+    if not dados:
+        return 0.0
+    n = len(dados)
+    return -sum((c / n) * math.log2(c / n) for c in Counter(dados).values())
+
+
+def listar_arquivos(pasta: Path):
+    nome_q = PASTA_QUARENTENA.name
+    for p in pasta.rglob("*"):
+        try:
+            if p.is_file() and not p.name.lower().startswith("luar_katana") \
+                    and not any(par.name == nome_q for par in p.parents):
+                yield p
+        except OSError:
+            continue
+
+
+def heuristica_basica(caminho: Path) -> list[str]:
+    motivos = []
+    suf = [s.lower() for s in caminho.suffixes]
+    partes = {p.lower() for p in caminho.parts}
+    if any(m in caminho.name.lower() for m in NOMES_MINERADORES):
+        motivos.append("[minerador] nome típico de minerador de criptomoeda")
+    if any(m in caminho.name.lower() for m in NOMES_MALWARE):
+        motivos.append("[trojan] nome de malware/ferramenta de invasão conhecido")
+    if caminho.name.lower() == "autorun.inf":
+        motivos.append("[worm] autorun.inf (vírus de pendrive usam isso para rodar sozinhos)")
+
+    if len(suf) >= 2 and suf[-1] in EXT_PERIGOSAS and suf[-2] in EXT_ISCA:
+        motivos.append("dupla extensão enganosa")
+    if suf and suf[-1] in EXT_PERIGOSAS and partes & PASTAS_SUSPEITAS:
+        motivos.append("executável em pasta suspeita")
+    if caminho.name.startswith(".") and suf and suf[-1] in EXT_PERIGOSAS:
+        motivos.append("executável oculto")
+    try:
+        with caminho.open("rb") as f:
+            cab = f.read(2)
+        if cab == b"MZ" and suf and suf[-1] not in EXT_PERIGOSAS:
+            motivos.append("executável Windows disfarçado de outro formato")
+    except OSError:
+        pass
+    return motivos
+
+
+_FORTES_C = _compilar(PADROES_SUSPEITOS + MINERADORES_FORTES + MALWARE_FORTES)
+_FRACOS_C = _compilar([(rx, d) for rx, d in MALWARE_FRACOS if rx != rb"[A-Za-z0-9+/]{600,}={0,2}"])
+_BASE64_GIGANTE = (re.compile(rb"[A-Za-z0-9+/]{600,}={0,2}"), "[ofuscação?] bloco Base64 gigante (possível carga escondida)")
+
+
+def padroes_em_bytes(dados: bytes, android: bool = False) -> tuple[list[str], list[str]]:
+    """Devolve (indícios fortes, indícios fracos)."""
+    if _parece_utf16(dados):                       # comandos em UTF-16 (atalhos .lnk, scripts do Windows)
+        dados = dados + b"\n" + dados.replace(b"\x00", b"")
+    baixo = dados.lower()
+    fortes = [d for rx, d in _FORTES_C if rx.search(baixo)]
+    fracos = []
+    if android:                                    # fase 2: inclui os indícios fracos
+        fracos += [d for rx, d in PADROES_ANDROID if re.search(rx, dados)]
+        fracos += [d for rx, d in _FRACOS_C if rx.search(baixo)]
+        if _BASE64_GIGANTE[0].search(dados):         # este diferencia maiúsculas: busca no original
+            fracos.append(_BASE64_GIGANTE[1])
+    if re.search(CARTEIRA_MONERO, dados):
+        fracos.append("[minerador?] contém algo parecido com carteira Monero")
+    f2, fr2 = detectar_espiao(dados)
+    return fortes + f2, fracos + fr2
+
+
+def analise_profunda(caminho: Path) -> list[str]:
+    """Olha dentro de um arquivo solto (até LIMITE_LEITURA bytes)."""
+    try:
+        with caminho.open("rb") as f:
+            dados = f.read(LIMITE_LEITURA)
+    except OSError:
+        return ["não foi possível ler o arquivo"]
+    fortes, _ = padroes_em_bytes(dados)
+    if len(dados) > 4096 and entropia(dados[:1024 * 1024]) > 7.5:
+        fortes.append("conteúdo muito embaralhado (possível empacotado/criptografado)")
+    return fortes
+
+
+# ------------------------------------------------------- pacotes (APK / JAR)
+def heuristica_nome_interno(nome: str) -> list[str]:
+    motivos = []
+    pp = PurePosixPath(nome)
+    suf = [s.lower() for s in pp.suffixes]
+    if any(m in pp.name.lower() for m in NOMES_MINERADORES):
+        motivos.append("[minerador] nome típico de minerador de criptomoeda")
+    if len(suf) >= 2 and suf[-1] in EXT_PERIGOSAS and suf[-2] in EXT_ISCA:
+        motivos.append("dupla extensão enganosa")
+    if ".." in pp.parts:
+        motivos.append("caminho com '..' (tenta escapar da pasta)")
+    return motivos
+
+
+def _ler_entrada(z: zipfile.ZipFile, info: zipfile.ZipInfo) -> tuple[str, bytes]:
+    h = hashlib.sha256()
+    inicio = b""
+    with z.open(info) as f:
+        while True:
+            bloco = f.read(1024 * 1024)
+            if not bloco:
+                break
+            if len(inicio) < LIMITE_LEITURA:
+                inicio += bloco[: LIMITE_LEITURA - len(inicio)]
+            h.update(bloco)
+    return h.hexdigest(), inicio
+
+
+def analisar_dentro(caminho: Path, hashes_ruins: set[str], so_nomes: set[str] | None = None,
+                    padroes: int = 0) -> dict[str, tuple[list[str], bool]]:
+    """
+    Examina os arquivos de dentro de um APK/JAR.
+    Devolve {nome_interno: (motivos, forte)}; 'forte' = evidência suficiente para remover.
+    padroes=0: só hash e nomes/cabeçalhos. 1 (fase 1): + conteúdo, só indícios FORTES
+    (minerador/espião/malware). 2 (fase 2): + indícios fracos.
+    """
+    achados: dict[str, tuple[list[str], bool]] = {}
+    try:
+        z = zipfile.ZipFile(caminho)
+    except (zipfile.BadZipFile, OSError):
+        return achados
+    with z:
+        for info in z.infolist():
+            if info.is_dir() or info.file_size > LIMITE_ENTRADA:
+                continue
+            if so_nomes is not None and info.filename not in so_nomes:
+                continue
+            try:
+                h, inicio = _ler_entrada(z, info)
+            except Exception:  # entrada criptografada/corrompida
+                continue
+            motivos, forte = [], False
+            if h in hashes_ruins:
+                motivos.append("hash conhecido")
+                forte = True
+            nomes = heuristica_nome_interno(info.filename)
+            if nomes:
+                motivos += nomes
+                forte = True
+            suf = PurePosixPath(info.filename).suffix.lower()
+            if inicio[:2] == b"MZ" and suf not in EXT_PERIGOSAS:
+                motivos.append("executável Windows escondido no pacote")
+                forte = True
+            if padroes:
+                fortes, fracos = padroes_em_bytes(inicio, android=padroes >= 2)
+                if fortes:
+                    motivos += fortes
+                    forte = True
+                if padroes >= 2:
+                    motivos += fracos
+                if PurePosixPath(info.filename).name == "AndroidManifest.xml":
+                    perms = permissoes_espias(inicio)
+                    if len(perms) >= 4:
+                        motivos.append(f"[espião?] pede {len(perms)} permissões sensíveis (SMS, microfone, localização...)")
+            if motivos:
+                achados[info.filename] = (motivos, forte)
+    return achados
+
+
+def vizinhos_internos(caminho: Path, nomes_alvo) -> set[str]:
+    dirs = {str(PurePosixPath(n).parent) for n in nomes_alvo}
+    try:
+        with zipfile.ZipFile(caminho) as z:
+            todos = z.namelist()
+    except (zipfile.BadZipFile, OSError):
+        return set()
+    return {n for n in todos if not n.endswith("/")
+            and str(PurePosixPath(n).parent) in dirs and n not in nomes_alvo}
+
+
+# ----------------------------------------------------------------- quarentena
+def _destino_livre(nome: str) -> Path:
+    PASTA_QUARENTENA.mkdir(exist_ok=True)
+    destino = PASTA_QUARENTENA / nome
+    n = 1
+    while destino.exists():
+        destino = PASTA_QUARENTENA / f"{n}_{nome}"
+        n += 1
+    return destino
+
+
+def quarentenar(caminho: Path) -> Path:
+    destino = _destino_livre(caminho.name + ".quarentena")
+    shutil.move(str(caminho), str(destino))
+    return destino
+
+
+def limpar_compactado(caminho: Path, nomes: set[str]) -> list[Path]:
+    """Tira SÓ os arquivos 'nomes' de dentro do APK/JAR e os guarda na quarentena."""
+    backup = _destino_livre(caminho.name + ".original.bak")
+    shutil.copy2(caminho, backup)
+    temp = caminho.with_name(caminho.name + ".luar_tmp")
+    extraidos = []
+    try:
+        with zipfile.ZipFile(caminho) as zin, zipfile.ZipFile(temp, "w") as zout:
+            for info in zin.infolist():
+                dados = zin.read(info.filename)
+                if info.filename in nomes:
+                    seguro = re.sub(r"[^\w.\-]", "_", info.filename)
+                    destino = _destino_livre(f"{caminho.name}__{seguro}.quarentena")
+                    destino.write_bytes(dados)
+                    extraidos.append(destino)
+                else:
+                    zout.writestr(info, dados)
+        temp.replace(caminho)
+    finally:
+        if temp.exists():
+            temp.unlink()
+    return extraidos
+
+
+# ------------------------------------------------------- desinfecção de scripts
+SCRIPTS_LIMPAVEIS = {".ps1", ".bat", ".cmd", ".vbs", ".js", ".sh", ".py", ".hta", ".wsf"}
+LIMITE_SCRIPT = 5 * 1024 * 1024
+# motivos que dizem respeito ao ARQUIVO inteiro (nome, disfarce, hash): não dá para "tirar só o vírus"
+MOTIVOS_DE_ARQUIVO_INTEIRO = {
+    "hash conhecido", "hash conhecido de malware", "dupla extensão enganosa", "executável oculto",
+    "executável Windows disfarçado de outro formato",
+    "[minerador] nome típico de minerador de criptomoeda",
+    "[trojan] nome de malware/ferramenta de invasão conhecido",
+    "[worm] autorun.inf (vírus de pendrive usam isso para rodar sozinhos)",
+}
+COMENTARIOS = ("#", "//", "'", "::", "rem ", "@rem ")
+
+
+def _ler_script(caminho: Path) -> tuple[str, str] | None:
+    try:
+        if caminho.stat().st_size > LIMITE_SCRIPT:
+            return None
+        dados = caminho.read_bytes()
+    except OSError:
+        return None
+    if dados[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        enc = "utf-16"
+    elif dados[:3] == b"\xef\xbb\xbf":
+        enc = "utf-8-sig"
+    else:
+        try:
+            dados.decode("utf-8")
+            enc = "utf-8"
+        except UnicodeDecodeError:
+            enc = "latin-1"
+    try:
+        return dados.decode(enc), enc
+    except UnicodeDecodeError:
+        return None
+
+
+def desinfetar_script(caminho: Path) -> tuple[str, list[tuple[int, str, str]]]:
+    """
+    Tira de um script SÓ as linhas maliciosas e reescreve o arquivo (o original vai para a quarentena).
+    Devolve (resultado, linhas_removidas[(nº, trecho, motivo)]):
+      'limpo'  -> arquivo reescrito sem o vírus
+      'inteiro'-> o arquivo todo é o vírus (ou o vírus não dá para separar): quem chama decide (quarentena)
+    """
+    lido = _ler_script(caminho)
+    if lido is None:
+        return "inteiro", []
+    texto, enc = lido
+    linhas = texto.splitlines(keepends=True)
+    removidas, mantidas = [], []
+    for n, linha in enumerate(linhas, 1):
+        motivos = [d for rx, d in _FORTES_C if rx.search(linha.lower().encode("utf-8", "ignore"))]
+        if motivos:
+            removidas.append((n, linha.strip()[:90], motivos[0]))
+        else:
+            mantidas.append(linha)
+    if not removidas:
+        return "inteiro", []                      # o indício atravessa várias linhas: não dá para isolar
+
+    uteis = [l for l in mantidas if l.strip() and not l.strip().lower().startswith(COMENTARIOS)]
+    nao_vazias = sum(1 for l in linhas if l.strip())
+    if not uteis or len(removidas) > 0.5 * max(nao_vazias, 1):
+        return "inteiro", []                      # sobraria quase nada: o arquivo todo é o vírus
+
+    novo = "".join(mantidas)
+    if padroes_em_bytes(novo.encode("utf-8", "ignore"))[0]:
+        return "inteiro", []                      # ainda sobraria indício: não confio na limpeza
+
+    backup = _destino_livre(caminho.name + ".original.bak")
+    shutil.copy2(caminho, backup)
+    caminho.write_bytes(novo.encode(enc))
+    return "limpo", removidas
+
+
+# --------------------------------------------------------------------- motor
+def perigoso(motivos: list[str]) -> bool:
+    """Arquivo solto com evidência forte (hash conhecido, minerador, espião, padrão de malware)."""
+    return any(m.startswith("hash conhecido") or tag_forte(m) or m in DESCRICOES_FORTES for m in motivos)
+
+
+def executar(pasta: Path, quarentena: bool, emitir, cancelar=None, janela_min: int = 15,
+             desinfetar: bool = True) -> None:
+    """
+    Roda a varredura completa. 'emitir(tipo, ...)' recebe os eventos:
+      etapa(i, 'run'|'ok'), status(txt), caminho(txt), progresso(0-100),
+      log(txt, tag), fim(n_alvos, n_perigosos), cancelado(), erro(txt)
+    """
+    def parar() -> bool:
+        if cancelar is not None and cancelar.is_set():
+            emitir("cancelado")
+            return True
+        return False
+
+    try:
+        # ---- etapa 0: contar
+        emitir("etapa", 0, "run")
+        emitir("status", "Contando arquivos...")
+        arquivos = []
+        for p in listar_arquivos(pasta):
+            arquivos.append(p)
+            if len(arquivos) % 500 == 0:
+                emitir("caminho", str(p))
+                if parar():
+                    return
+        total = max(len(arquivos), 1)
+        emitir("etapa", 0, "ok")
+        emitir("log", f"{len(arquivos)} arquivos encontrados.", "info")
+
+        if not ARQUIVO_HASHES.exists():
+            emitir("log", "Aviso: hashes_maliciosos.txt não existe; só a heurística vai funcionar.", "aviso")
+        hashes_ruins = carregar_hashes()
+
+        # ---- etapa 1: fase 1
+        emitir("etapa", 1, "run")
+        emitir("status", "Analisando arquivos...")
+        alvos: dict[Path, list[str]] = {}
+        internos: dict[Path, dict] = {}
+        n_cript, notas = 0, []                 # sinais de ransomware já em ação
+        ultimo = 0.0
+        for i, p in enumerate(arquivos, 1):
+            if parar():
+                return
+            agora = time.time()
+            if agora - ultimo > 0.05:
+                emitir("caminho", str(p))
+                emitir("progresso", 5 + 55 * i / total)
+                ultimo = agora
+
+            nl = p.name.lower()
+            if p.suffix.lower() in EXT_RANSOMWARE:
+                n_cript += 1
+            if nl in NOTAS_RESGATE_EXATAS or any(n in nl for n in NOTAS_RESGATE):
+                notas.append(p)
+
+            h = sha256(p)
+            if h and h in hashes_ruins:
+                alvos[p] = ["hash conhecido"]
+                emitir("log", f"[INFECTADO] {p}", "ruim")
+                continue
+            if p.suffix.lower() in COMPACTADOS:
+                achados = analisar_dentro(p, hashes_ruins, padroes=1)
+                if achados:
+                    internos[p] = achados
+                    for nome, (mot, _forte) in achados.items():
+                        inf = "hash conhecido" in mot
+                        ameaca = any(tag_forte(m) for m in mot)
+                        rot = "INFECTADO" if inf else ("AMEAÇA" if ameaca else "SUSPEITO")
+                        emitir("log", f"[{rot}] {p.name} -> {nome}  ({'; '.join(mot)})",
+                               "ruim" if (inf or ameaca) else "aviso")
+                continue
+            motivos = heuristica_basica(p)
+            if p.suffix.lower() in EXT_CONTEUDO:
+                motivos += conteudo_forte(p)
+            if motivos:
+                alvos[p] = motivos
+                rot = "AMEAÇA" if perigoso(motivos) else "SUSPEITO"
+                emitir("log", f"[{rot}] {p}  ({'; '.join(motivos)})",
+                       "ruim" if rot == "AMEAÇA" else "aviso")
+
+        # ransomware que já agiu: muitos arquivos com extensão de "criptografado" e notas de resgate
+        n_ransom = 0
+        if n_cript >= 5:
+            n_ransom = 1
+            emitir("log", f"[RANSOMWARE?] {n_cript} arquivos com extensão típica de ransomware (.locked, .wncry...). "
+                          f"Possível ataque em andamento: desligue a internet e NÃO reinicie o PC.", "ruim")
+        for p in notas[:5]:
+            n_ransom = 1
+            emitir("log", f"[RANSOMWARE?] possível nota de resgate: {p}", "ruim")
+
+        # processos e conexões de agora (mineradores e malware em execução)
+        n_proc_perigosos = 0
+        for nome, mot in processos_suspeitos():
+            n_proc_perigosos += 1
+            emitir("log", f"[AMEAÇA] processo em execução: {nome}  ({mot})", "ruim")
+        for c in conexoes_suspeitas():
+            emitir("log", f"[ATENÇÃO] {c}", "aviso")
+        emitir("progresso", 60)
+        emitir("etapa", 1, "ok")
+
+        # ---- etapa 2: fase 2 (caça aos arquivos do vírus)
+        emitir("etapa", 2, "run")
+        emitir("status", "Caçando arquivos ligados aos vírus...")
+        candidatos: dict[Path, str] = {}
+        if alvos:
+            por_pasta: dict[Path, list[Path]] = defaultdict(list)
+            por_tamanho: dict[int, list[Path]] = defaultdict(list)
+            for p in arquivos:
+                por_pasta[p.parent].append(p)
+                try:
+                    por_tamanho[p.stat().st_size].append(p)
+                except OSError:
+                    pass
+            janela = janela_min * 60
+            for k, alvo in enumerate(list(alvos), 1):
+                if parar():
+                    return
+                emitir("caminho", str(alvo))
+                emitir("progresso", 60 + 15 * k / max(len(alvos), 1))
+                try:
+                    st = alvo.stat()
+                except OSError:
+                    continue
+                for p in por_pasta.get(alvo.parent, []):
+                    if p in alvos or p in candidatos or p in internos or p.suffix.lower() in COMPACTADOS:
+                        continue  # APK/JAR são tratados por dentro, nunca como arquivo solto
+                    try:
+                        dt = abs(p.stat().st_mtime - st.st_mtime)
+                    except OSError:
+                        continue
+                    if dt <= janela:
+                        candidatos[p] = f"criado perto de {alvo.name} (mesma pasta, janela de {janela_min} min)"
+                h_alvo = sha256(alvo)
+                if h_alvo:
+                    for p in por_tamanho.get(st.st_size, []):
+                        if p == alvo or p in alvos:
+                            continue
+                        if sha256(p) == h_alvo:
+                            alvos[p] = [f"cópia idêntica de {alvo.name}"]
+                            candidatos.pop(p, None)
+                            emitir("log", f"[CÓPIA] {p}  (idêntica a {alvo.name})", "ruim")
+
+        # vizinhos dentro dos APK/JAR contaminados
+        for pacote in list(internos):
+            if parar():
+                return
+            emitir("caminho", str(pacote))
+            viz = vizinhos_internos(pacote, set(internos[pacote]))
+            if not viz:
+                continue
+            extra = analisar_dentro(pacote, hashes_ruins, so_nomes=viz, padroes=2)
+            for nome, (mot, forte) in extra.items():
+                internos[pacote][nome] = (mot, forte)
+                emitir("log", f"[{'AMEAÇA' if forte else 'ATENÇÃO'}] {pacote.name} -> {nome}  "
+                              f"(vizinho do arquivo contaminado: {'; '.join(mot)})",
+                       "ruim" if forte else "aviso")
+        emitir("progresso", 75)
+        emitir("etapa", 2, "ok")
+
+        # ---- etapa 3: análise profunda de conteúdo
+        emitir("etapa", 3, "run")
+        emitir("status", "Análise profunda de conteúdo...")
+        so_codigo = EXT_PERIGOSAS | EXT_CONTEUDO
+        for k, (p, razao) in enumerate(candidatos.items(), 1):
+            if parar():
+                return
+            emitir("caminho", str(p))
+            emitir("progresso", 75 + 20 * k / max(len(candidatos), 1))
+            mot = analise_profunda(p)
+            if p.suffix.lower() not in so_codigo:
+                # entropia alta é normal em foto, vídeo e zip: só vale para código
+                mot = [m for m in mot if not m.startswith("conteúdo muito embaralhado")]
+            if mot:
+                alvos[p] = mot + [razao]
+                emitir("log", f"[AMEAÇA] {p}  ({'; '.join(mot)})", "ruim")
+        for p in list(alvos):
+            if parar():
+                return
+            if p.suffix.lower() in so_codigo and not any("embaralhado" in m for m in alvos[p]):
+                for m in analise_profunda(p):
+                    if m.startswith("conteúdo muito embaralhado") and m not in alvos[p]:
+                        alvos[p].append(m)
+        emitir("progresso", 95)
+
+        # ---- quarentena
+        if quarentena:
+            emitir("status", "Movendo para a quarentena...")
+            for p in alvos:
+                if desinfetar and p.suffix.lower() in SCRIPTS_LIMPAVEIS \
+                        and not (set(alvos[p]) & MOTIVOS_DE_ARQUIVO_INTEIRO):
+                    try:
+                        resultado, removidas = desinfetar_script(p)
+                    except OSError as e:
+                        resultado, removidas = "inteiro", []
+                        emitir("log", f"Não consegui limpar {p.name}: {e}", "aviso")
+                    if resultado == "limpo":
+                        emitir("log", f"Desinfetado: {p.name}  ({len(removidas)} linha(s) maliciosa(s) removida(s); "
+                                      f"o resto do arquivo foi mantido; original guardado na quarentena)", "ok")
+                        for n, trecho, mot in removidas[:8]:
+                            emitir("log", f"    linha {n}: {trecho}   <- {mot}", "info")
+                        if len(removidas) > 8:
+                            emitir("log", f"    ... e mais {len(removidas) - 8} linha(s)", "info")
+                        continue
+                    emitir("log", f"{p.name}: o arquivo inteiro é o vírus (nada a reaproveitar); vai para a quarentena.", "aviso")
+                try:
+                    d = quarentenar(p)
+                    emitir("log", f"Quarentena: {p.name} -> {d.name}", "ok")
+                except OSError as e:
+                    emitir("log", f"Não consegui isolar {p.name}: {e}", "aviso")
+            for pacote, achados in internos.items():
+                nomes = {n for n, (_m, forte) in achados.items() if forte}
+                fracos = len(achados) - len(nomes)
+                if nomes:
+                    try:
+                        extraidos = limpar_compactado(pacote, nomes)
+                        emitir("log", f"{pacote.name}: {len(extraidos)} arquivo(s) removido(s) do pacote "
+                                      f"(backup guardado na quarentena).", "ok")
+                    except Exception as e:  # noqa: BLE001
+                        emitir("log", f"Não consegui limpar {pacote.name}: {e}", "aviso")
+                if fracos:
+                    emitir("log", f"{pacote.name}: {fracos} indício(s) fraco(s) apenas relatado(s).", "info")
+        emitir("etapa", 3, "ok")
+
+        n_alvos = len(alvos) + sum(len(v) for v in internos.values()) + n_ransom
+        n_perig = (sum(1 for m in alvos.values() if perigoso(m))
+                   + sum(1 for v in internos.values() for (_m, forte) in v.values() if forte)
+                   + n_proc_perigosos + n_ransom)
+        emitir("fim", n_alvos, n_perig)
+    except Exception as e:  # noqa: BLE001
+        emitir("erro", str(e))
+
+
+# ------------------------------------------------------------ linha de comando
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Luar Katana - mini antivírus")
+    ap.add_argument("caminho", help="pasta a varrer")
+    ap.add_argument("--quarentena", action="store_true", help="move o que for encontrado para a quarentena")
+    ap.add_argument("--janela", type=int, default=15, help="janela de tempo (min) da fase 2 (padrão 15)")
+    ap.add_argument("--sem-desinfetar", action="store_true",
+                    help="com --quarentena, move o script inteiro em vez de tirar só as linhas maliciosas")
+    args = ap.parse_args()
+
+    pasta = Path(args.caminho).resolve()
+    if not pasta.is_dir():
+        print(f"Pasta não encontrada: {pasta}")
+        return 1
+
+    def emitir(tipo, *msg):
+        if tipo == "log":
+            print(msg[0])
+        elif tipo == "status":
+            print(f"== {msg[0]}")
+        elif tipo == "fim":
+            if msg[0] or msg[1]:
+                print(f"\nAmeaças: {msg[0]} alvo(s), {msg[1]} perigoso(s).")
+            else:
+                print("\nNenhuma ameaça encontrada.")
+        elif tipo == "erro":
+            print(f"Erro: {msg[0]}")
+        elif tipo == "cancelado":
+            print("Cancelado.")
+
+    executar(pasta, args.quarentena, emitir, janela_min=args.janela, desinfetar=not args.sem_desinfetar)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
