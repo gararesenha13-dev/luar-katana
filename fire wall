@@ -1,0 +1,818 @@
+#!/usr/bin/env python3
+"""
+LUAR KATANA - ESCUDO DE REDE (Windows)
+
+Controla o que SAI do seu PC para o Wi-Fi/internet usando o Firewall do Windows.
+Precisa ser aberto como ADMINISTRADOR. Em outros sistemas roda em modo simulação.
+
+Dois jeitos de proteger (podem ser usados juntos):
+
+1) VIGIA (o PC continua normal e você joga online)
+   * Fica de olho na pasta Downloads. Quando aparece um arquivo suspeito (hash conhecido,
+     minerador, espião, executável disfarçado...), cria uma regra que BLOQUEIA a internet
+     SÓ daquele programa (e, se quiser, manda o arquivo para a quarentena).
+   * A cada poucos segundos olha as conexões abertas: se um programa suspeito estiver
+     falando com a rede, bloqueia a saída dele e (opcional) encerra o processo.
+   * Jogos e o navegador não são afetados.
+
+2) ISOLAMENTO TOTAL ("nada sai do PC")
+   * Bloqueia TODA saída de rede, EXCETO os programas da lista de permitidos
+     (rede_permitidos.txt: seus jogos, launcher, navegador...). Só o DNS e o DHCP do
+     Windows ficam liberados para o PC conseguir resolver nomes e manter o IP.
+   * Atualizações do Windows, outros apps e malware ficam sem internet.
+   * Para desfazer: botão RESTAURAR no painel, ou  python luar_katana_escudo.py --restaurar
+
+3) PROTEÇÃO DE ENTRADA (impede vírus de entrar)
+   * Liga o firewall, bloqueia TODA conexão que tente entrar no PC e fecha as portas que
+     vermes e invasores usam (23 Telnet, 135/139/445 SMB-RPC, 3389 Área de Trabalho Remota,
+     5900 VNC). Regras de bloqueio têm prioridade sobre qualquer permissão.
+   * O vigia também passa a olhar Temp, a pasta de Inicialização do Windows e pendrives
+     (inclusive autorun.inf), e a quarentena automática vem LIGADA.
+   * Efeito colateral: compartilhamento de arquivos/impressora e acesso remoto AO seu PC
+     deixam de funcionar. Desfaça com --liberar-entrada.
+     (python luar_katana_escudo.py --proteger-entrada)
+
+Uso:
+  python luar_katana_escudo.py                      abre o painel
+  python luar_katana_escudo.py --vigiar             liga o vigia no terminal
+  python luar_katana_escudo.py --permitir "C:\\Jogos\\MeuJogo"   (arquivo .exe ou pasta)
+  python luar_katana_escudo.py --isolar             isolamento total
+  python luar_katana_escudo.py --restaurar          volta a rede ao normal
+  python luar_katana_escudo.py --limpar-bloqueios   remove os bloqueios do vigia
+  python luar_katana_escudo.py --status
+  (acrescente --simular para só ver os comandos, sem aplicar nada)
+"""
+
+import argparse
+import csv
+import ctypes
+import io
+import json
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import luar_katana as lk
+
+try:
+    import tkinter as tk
+    from tkinter import filedialog, messagebox
+except ImportError:  # sem interface gráfica: só linha de comando
+    tk = None
+
+BASE = Path(__file__).resolve().parent
+ARQ_ESTADO = BASE / "escudo_estado.json"
+ARQ_PERMITIDOS = BASE / "rede_permitidos.txt"
+ARQ_LOG = BASE / "escudo_log.txt"
+
+REGRA_BLOQUEIO = "LuarKatana-Bloqueio"
+REGRA_PERMITIDO = "LuarKatana-Permitido"
+POLITICA_PADRAO = "blockinbound,allowoutbound"
+REGRA_ENTRADA = "LuarKatana-Entrada"
+PORTAS_ENTRADA = {"23": "Telnet", "135": "RPC", "139": "NetBIOS", "445": "SMB (vermes tipo WannaCry)",
+                  "3389": "Área de Trabalho Remota", "5900": "VNC"}
+IS_WIN = sys.platform.startswith("win")
+
+TEMPORARIOS = {".crdownload", ".part", ".tmp", ".download", ".partial", ".opdownload"}
+ARQUIVOS_ANALISADOS = lk.COMPACTADOS | {".zip"}
+TIPOS_EXECUTAVEIS = lk.EXT_CONTEUDO | ARQUIVOS_ANALISADOS   # o que vale analisar em Temp/Inicialização/pendrive
+TIPOS_INICIALIZACAO = {".exe", ".bat", ".cmd", ".vbs", ".js", ".ps1", ".lnk", ".scr"}
+PASTAS_RISCO = ("downloads", "temp", "appdata")
+PASTAS_RIGIDO = ("downloads", "temp")       # o modo rígido só olha estas
+MAX_EXES_POR_PASTA = 500
+
+
+def e_admin() -> bool:
+    if not IS_WIN:
+        return False
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def pasta_downloads() -> Path:
+    return Path.home() / "Downloads"
+
+
+# ====================================================================== motor
+class Escudo:
+    """emitir(tag, texto) recebe os avisos. tags: info, ok, aviso, ruim."""
+
+    def __init__(self, emitir, simular: bool | None = None, pastas=None,
+                 quarentena: bool = True, matar: bool = True, rigido: bool = False,
+                 intervalo_conexoes: float = 10.0, pastas_exec=None, extras: bool = True):
+        self._emitir = emitir
+        self.simular = (not IS_WIN) if simular is None else simular
+        self.pastas = [Path(p).resolve() for p in (pastas or [pasta_downloads()])]
+        self.quarentena = quarentena
+        # pastas onde só arquivos executáveis são analisados (Temp, Inicialização)
+        self.startup = None
+        if pastas_exec is None and extras and IS_WIN:
+            pastas_exec = []
+            if os.environ.get("TEMP"):
+                pastas_exec.append(Path(os.environ["TEMP"]))
+            if os.environ.get("APPDATA"):
+                self.startup = Path(os.environ["APPDATA"]) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+                pastas_exec.append(self.startup)
+        self.pastas_exec = [Path(p).resolve() for p in (pastas_exec or [])]
+        self.vigiar_pendrives = extras
+        self._pendrives_vistos: set = set()
+        self.matar = matar
+        self.rigido = rigido
+        self.intervalo_conexoes = intervalo_conexoes
+        self.hashes = lk.carregar_hashes()
+        self.estado = self._carregar_estado()
+        self._vistos: dict[Path, tuple] = {}
+        self._pendentes: dict[Path, tuple] = {}
+        self._cache_scan: dict[str, tuple] = {}
+        self._avisados: set = set()
+
+    # ---------------------------------------------------------------- infra
+    def emitir(self, tag: str, texto: str) -> None:
+        self._emitir(tag, texto)
+        try:
+            with ARQ_LOG.open("a", encoding="utf-8") as f:
+                f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [{tag}] {texto}\n")
+        except OSError:
+            pass
+
+    def _carregar_estado(self) -> dict:
+        try:
+            e = json.loads(ARQ_ESTADO.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            e = {}
+        e.setdefault("isolado", False)
+        e.setdefault("bloqueados", [])
+        e.setdefault("politica_original", POLITICA_PADRAO)
+        e.setdefault("entrada_protegida", False)
+        return e
+
+    def _salvar_estado(self) -> None:
+        try:
+            ARQ_ESTADO.write_text(json.dumps(self.estado, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+
+    def _exec(self, cmd: list[str]) -> tuple[int, str]:
+        if self.simular:
+            self.emitir("info", "[simulação] " + " ".join(cmd))
+            return 0, ""
+        extra = {"creationflags": 0x08000000} if IS_WIN else {}  # sem janela preta
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, errors="ignore", timeout=30, **extra)
+            return r.returncode, r.stdout
+        except Exception as e:  # noqa: BLE001
+            return 1, str(e)
+
+    def _netsh(self, *args) -> tuple[int, str]:
+        return self._exec(["netsh", "advfirewall", *args])
+
+    def _checar_admin(self) -> bool:
+        if self.simular or e_admin():
+            return True
+        self.emitir("ruim", "Preciso de permissão de ADMINISTRADOR para mexer no firewall. "
+                            "Feche e abra o programa com 'Executar como administrador'.")
+        return False
+
+    def _regra(self, nome, direcao, acao, programa=None, extra=()) -> int:
+        args = ["firewall", "add", "rule", f"name={nome}", f"dir={direcao}", f"action={acao}",
+                "enable=yes", "profile=any"]
+        if programa:
+            args.append(f"program={programa}")
+        args += list(extra)
+        return self._netsh(*args)[0]
+
+    # ------------------------------------------------------ lista de permitidos
+    def permitidos(self) -> list[str]:
+        try:
+            linhas = ARQ_PERMITIDOS.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return []
+        return [l.strip() for l in linhas if l.strip() and not l.startswith("#")]
+
+    def _expandir(self, entrada: str) -> list[Path]:
+        p = Path(entrada)
+        if p.is_file():
+            return [p]
+        if p.is_dir():
+            achados = []
+            for exe in p.rglob("*.exe"):
+                achados.append(exe)
+                if len(achados) >= MAX_EXES_POR_PASTA:
+                    break
+            return achados
+        return []
+
+    def _todos_exes_permitidos(self) -> list[Path]:
+        vistos, res = set(), []
+        for e in self.permitidos():
+            for exe in self._expandir(e):
+                if str(exe).lower() not in vistos:
+                    vistos.add(str(exe).lower())
+                    res.append(exe)
+        return res
+
+    def adicionar_permitido(self, entrada: str) -> None:
+        entrada = str(Path(entrada).resolve())  # sempre caminho completo
+        if entrada in self.permitidos():
+            return
+        with ARQ_PERMITIDOS.open("a", encoding="utf-8") as f:
+            f.write(entrada + "\n")
+        self.emitir("ok", f"Permitido: {entrada}")
+        if self.estado["isolado"] and self._checar_admin():
+            for exe in self._expandir(entrada):
+                self._regra(REGRA_PERMITIDO, "out", "allow", programa=str(exe))
+
+    def remover_permitido(self, entrada: str) -> None:
+        resto = [e for e in self.permitidos() if e != entrada]
+        ARQ_PERMITIDOS.write_text("\n".join(resto) + ("\n" if resto else ""), encoding="utf-8")
+        self.emitir("info", f"Removido da lista: {entrada}")
+        if self.estado["isolado"] and self._checar_admin():
+            for exe in self._expandir(entrada):
+                self._netsh("firewall", "delete", "rule", f"name={REGRA_PERMITIDO}", f"program={exe}")
+
+    def _esta_permitido(self, caminho: Path) -> bool:
+        c = str(caminho).lower()
+        for e in self.permitidos():
+            e = e.lower().rstrip("\\/")
+            if c == e or c.startswith(e + os.sep):
+                return True
+        return False
+
+    # ------------------------------------------------------ isolamento total
+    def _politica_atual(self) -> str:
+        if self.simular:
+            return POLITICA_PADRAO
+        _, saida = self._netsh("show", "allprofiles", "firewallpolicy")
+        m = re.search(r"(Block|Allow)Inbound\s*,\s*(Block|Allow)Outbound", saida, re.IGNORECASE)
+        return m.group(0).replace(" ", "").lower() if m else POLITICA_PADRAO
+
+    def isolar(self) -> bool:
+        if not self._checar_admin():
+            return False
+        exes = self._todos_exes_permitidos()
+        if not exes:
+            self.emitir("aviso", "Nenhum programa na lista de permitidos: NADA terá internet (nem o navegador).")
+        self.emitir("info", "Preparando regras de isolamento...")
+
+        # 1) libera antes de fechar, para não cortar a conexão no meio do processo
+        self._netsh("firewall", "delete", "rule", f"name={REGRA_PERMITIDO}")
+        svchost = r"%SystemRoot%\system32\svchost.exe"
+        self._regra(REGRA_PERMITIDO, "out", "allow", programa=svchost, extra=["service=dnscache"])
+        self._regra(REGRA_PERMITIDO, "out", "allow", programa=svchost, extra=["service=dhcp"])
+        for exe in exes:
+            self._regra(REGRA_PERMITIDO, "out", "allow", programa=str(exe))
+
+        # 2) guarda a política atual (só na primeira vez) e fecha a saída
+        if not self.estado["isolado"]:
+            atual = self._politica_atual()
+            if "blockoutbound" in atual:  # já estava fechada por outra coisa: não sobrescreve o padrão
+                atual = POLITICA_PADRAO
+            self.estado["politica_original"] = atual
+        self._netsh("set", "allprofiles", "firewallpolicy", "blockinbound,blockoutbound")
+        self.estado["isolado"] = True
+        self._salvar_estado()
+        self.emitir("ruim", f"ISOLAMENTO ATIVO: só {len(exes)} programa(s) permitido(s) falam com a rede.")
+        return True
+
+    def restaurar(self) -> bool:
+        if not self._checar_admin():
+            return False
+        pol = self.estado.get("politica_original") or POLITICA_PADRAO
+        if not re.fullmatch(r"(block|allow)inbound,(block|allow)outbound", pol):
+            pol = POLITICA_PADRAO
+        # reabre a saída primeiro, depois apaga as regras de exceção
+        self._netsh("set", "allprofiles", "firewallpolicy", pol)
+        self._netsh("firewall", "delete", "rule", f"name={REGRA_PERMITIDO}")
+        self.estado["isolado"] = False
+        self._salvar_estado()
+        self.emitir("ok", "Rede restaurada ao normal.")
+        return True
+
+    # ----------------------------------------------- bloqueio de um programa
+    def bloquear_programa(self, caminho: Path, motivo: str, pid=None) -> None:
+        chave = str(caminho).lower()
+        if chave in (b.lower() for b in self.estado["bloqueados"]):
+            return
+        if not self._checar_admin():
+            return
+        self._regra(REGRA_BLOQUEIO, "out", "block", programa=str(caminho))
+        self._regra(REGRA_BLOQUEIO, "in", "block", programa=str(caminho))
+        self.estado["bloqueados"].append(str(caminho))
+        self._salvar_estado()
+        self.emitir("ruim", f"INTERNET BLOQUEADA para {caminho.name}  ({motivo})")
+        if self.matar and pid:
+            self._exec(["taskkill", "/PID", str(pid), "/F"])
+            self.emitir("ruim", f"Processo {caminho.name} (PID {pid}) encerrado.")
+
+    def limpar_bloqueios(self) -> None:
+        if not self._checar_admin():
+            return
+        self._netsh("firewall", "delete", "rule", f"name={REGRA_BLOQUEIO}")
+        n = len(self.estado["bloqueados"])
+        self.estado["bloqueados"] = []
+        self._salvar_estado()
+        self.emitir("ok", f"{n} bloqueio(s) do vigia removido(s).")
+
+    # ------------------------------------------------------------ análise
+    def avaliar_arquivo(self, p: Path) -> list[str]:
+        try:
+            st = p.stat()
+        except OSError:
+            return []
+        chave = str(p).lower()
+        em_cache = self._cache_scan.get(chave)
+        if em_cache and em_cache[0] == (st.st_size, st.st_mtime):
+            return em_cache[1]
+
+        motivos = []
+        h = lk.sha256(p)
+        if h and h in self.hashes:
+            motivos.append("hash conhecido de malware")
+        suf = p.suffix.lower()
+        if suf in ARQUIVOS_ANALISADOS:
+            for nome, (mot, forte) in lk.analisar_dentro(p, self.hashes, padroes=1).items():
+                if forte:
+                    motivos.append(f"{nome}: {'; '.join(mot)}")
+        else:
+            # estar em Downloads é normal aqui, então essa heurística é descartada
+            motivos += [m for m in lk.heuristica_basica(p) if m != "executável em pasta suspeita"]
+            if suf in lk.EXT_CONTEUDO:
+                motivos += lk.conteudo_forte(p)
+        self._cache_scan[chave] = ((st.st_size, st.st_mtime), motivos)
+        return motivos
+
+    # -------------------------------------------------------- vigia: downloads
+    def _listar_pastas(self) -> dict[Path, tuple]:
+        atuais = {}
+        alvos = [(p, False) for p in self.pastas] + [(p, True) for p in self.pastas_exec]
+        for pasta, so_exec in alvos:
+            if not pasta.is_dir():
+                continue
+            for raiz, dirs, arqs in os.walk(pasta):
+                prof = len(Path(raiz).relative_to(pasta).parts)
+                if prof >= 2 or Path(raiz).name == lk.PASTA_QUARENTENA.name:
+                    dirs[:] = []
+                for a in arqs:
+                    p = Path(raiz) / a
+                    suf = p.suffix.lower()
+                    if suf in TEMPORARIOS or (so_exec and suf not in TIPOS_EXECUTAVEIS | TIPOS_INICIALIZACAO):
+                        continue
+                    try:
+                        st = p.stat()
+                    except OSError:
+                        continue
+                    atuais[p] = (st.st_size, st.st_mtime)
+        return atuais
+
+    def snapshot(self) -> None:
+        self._vistos = self._listar_pastas()
+        self._pendentes = {}
+
+    def ciclo_downloads(self) -> None:
+        atuais = self._listar_pastas()
+        for p, info in atuais.items():
+            if self._vistos.get(p) == info:
+                continue
+            if self._pendentes.get(p) == info:       # tamanho estável por 2 ciclos = download terminou
+                self._pendentes.pop(p, None)
+                self._vistos[p] = info
+                self._analisar_download(p)
+            else:
+                self._pendentes[p] = info
+
+    def _analisar_download(self, p: Path, silencioso: bool = False) -> bool:
+        """Analisa um arquivo novo. Devolve True se era suspeito."""
+        if self.startup and self.startup in p.parents and p.suffix.lower() in TIPOS_INICIALIZACAO:
+            self.emitir("aviso", f"Novo item na pasta de Inicialização do Windows: {p.name} "
+                                 f"(vírus usam isso para voltar a rodar sempre que o PC liga).")
+        motivos = self.avaliar_arquivo(p)
+        if not motivos:
+            if not silencioso:
+                self.emitir("info", f"Arquivo novo verificado: {p.name} (limpo)")
+            return False
+        self.emitir("ruim", f"ENTRADA SUSPEITA: {p.name}  ({'; '.join(motivos)})")
+        if p.suffix.lower() == ".exe":
+            self.bloquear_programa(p, "arquivo suspeito")
+        if self.quarentena:
+            try:
+                d = lk.quarentenar(p)
+                self.emitir("info", f"{p.name} enviado para a quarentena ({d.name}).")
+            except OSError as e:
+                self.emitir("aviso", f"Não consegui isolar {p.name}: {e}")
+        return True
+
+    # ----------------------------------------------------- vigia: pendrives
+    def detectar_pendrives(self) -> list[Path]:
+        if not IS_WIN:
+            return []
+        res = []
+        for letra in "DEFGHIJKLMNOPQRSTUVWXYZ":
+            raiz = f"{letra}:\\"
+            try:
+                if ctypes.windll.kernel32.GetDriveTypeW(raiz) == 2:  # 2 = removível
+                    res.append(Path(raiz))
+            except Exception:  # noqa: BLE001
+                pass
+        return res
+
+    def ciclo_pendrives(self) -> None:
+        if not self.vigiar_pendrives:
+            return
+        atuais = set(self.detectar_pendrives())
+        novos = atuais - self._pendrives_vistos
+        self._pendrives_vistos = atuais          # se for retirado e reconectado, verifica de novo
+        for raiz in novos:
+            self.emitir("aviso", f"Pendrive/disco removível detectado: {raiz}. Verificando...")
+            achou = self._escanear_midia(raiz)
+            self.emitir("ruim" if achou else "ok",
+                        f"{raiz}: {achou} item(ns) suspeito(s)." if achou else f"{raiz}: nada suspeito.")
+
+    def _escanear_midia(self, raiz: Path, limite: int = 3000) -> int:
+        achou = contados = 0
+        for r, dirs, arqs in os.walk(raiz):
+            if len(Path(r).relative_to(raiz).parts) >= 3:
+                dirs[:] = []
+            for a in arqs:
+                p = Path(r) / a
+                if a.lower() == "autorun.inf":
+                    achou += 1
+                    self.emitir("ruim", f"{p}: autorun.inf (vírus de pendrive usam isso para rodar sozinhos)")
+                    if self.quarentena:
+                        try:
+                            lk.quarentenar(p)
+                        except OSError:
+                            pass
+                    continue
+                if p.suffix.lower() in TIPOS_EXECUTAVEIS:
+                    contados += 1
+                    if contados > limite:
+                        return achou
+                    if self._analisar_download(p, silencioso=True):
+                        achou += 1
+        return achou
+
+    # ------------------------------------------------- proteção de entrada
+    def proteger_entrada(self) -> bool:
+        if not self._checar_admin():
+            return False
+        self._netsh("set", "allprofiles", "state", "on")
+        atual = self._politica_atual()
+        saida = "blockoutbound" if "blockoutbound" in atual else "allowoutbound"  # não mexe na saída
+        self._netsh("set", "allprofiles", "firewallpolicy", f"blockinbound,{saida}")
+
+        # fecha as portas que vermes e invasores usam (bloqueio vence qualquer permissão)
+        self._netsh("firewall", "delete", "rule", f"name={REGRA_ENTRADA}")
+        portas = ",".join(PORTAS_ENTRADA)
+        for proto in ("TCP", "UDP"):
+            self._regra(REGRA_ENTRADA, "in", "block", extra=[f"protocol={proto}", f"localport={portas}"])
+
+        self.estado["entrada_protegida"] = True
+        self._salvar_estado()
+        self.quarentena = True  # quarentena automática vem LIGADA
+        lista = ", ".join(f"{p} {n}" for p, n in PORTAS_ENTRADA.items())
+        self.emitir("ruim", f"ENTRADA PROTEGIDA: toda conexão de fora é bloqueada. Portas fechadas: {lista}.")
+        self.emitir("aviso", "Compartilhamento de arquivos/impressora e acesso remoto AO seu PC não funcionam "
+                             "enquanto isso estiver ligado.")
+        return True
+
+    def liberar_entrada(self) -> bool:
+        if not self._checar_admin():
+            return False
+        self._netsh("firewall", "delete", "rule", f"name={REGRA_ENTRADA}")
+        self.estado["entrada_protegida"] = False
+        self._salvar_estado()
+        self.emitir("ok", "Portas de entrada reabertas (o firewall continua ligado).")
+        return True
+
+    # ------------------------------------------------ vigia: conexões abertas
+    def _caminhos_processos(self) -> dict[int, Path]:
+        """{PID: caminho do .exe} dos processos rodando (só Windows)."""
+        cmd = ["powershell", "-NoProfile", "-Command",
+               "Get-CimInstance Win32_Process | Select-Object ProcessId,ExecutablePath | "
+               "ConvertTo-Csv -NoTypeInformation"]
+        _, saida = self._exec(cmd)
+        res = {}
+        for lin in csv.DictReader(io.StringIO(saida)):
+            try:
+                if lin.get("ExecutablePath"):
+                    res[int(lin["ProcessId"])] = Path(lin["ExecutablePath"])
+            except (ValueError, KeyError, TypeError):
+                continue
+        return res
+
+    def ciclo_conexoes(self) -> None:
+        """Olha quem está falando com a rede agora e bloqueia programa suspeito."""
+        if not IS_WIN or self.simular:
+            return
+        saida = lk._rodar(["netstat", "-ano"])
+        com_conexao: dict[int, list[str]] = {}
+        for linha in saida.splitlines():
+            partes = linha.split()
+            if len(partes) < 5 or partes[0].upper() != "TCP":
+                continue
+            estado = partes[-2].upper()
+            if not (estado == "ESTABLISHED" or estado.startswith("ESTABELEC")):
+                continue
+            remoto = partes[2]
+            if remoto.startswith(("127.", "[::1]", "0.0.0.0")):
+                continue
+            try:
+                com_conexao.setdefault(int(partes[-1]), []).append(remoto)
+            except ValueError:
+                continue
+        if not com_conexao:
+            return
+
+        caminhos = self._caminhos_processos()
+        proprio = Path(sys.executable).resolve()
+        for pid, remotos in com_conexao.items():
+            caminho = caminhos.get(pid)
+            if not caminho or caminho == proprio or str(caminho).lower() in (b.lower() for b in self.estado["bloqueados"]):
+                continue
+            partes = {x.lower() for x in caminho.parts}
+            nome = caminho.name.lower()
+            motivo = None
+
+            if any(m in nome for m in lk.NOMES_MINERADORES):
+                motivo = "nome de minerador de criptomoeda"
+            elif any(m in nome for m in lk.NOMES_MALWARE):
+                motivo = "nome de malware/ferramenta de invasão conhecido"
+            elif partes & set(PASTAS_RISCO):
+                mot = self.avaliar_arquivo(caminho)
+                if mot:
+                    motivo = "; ".join(mot)
+            if not motivo and self.rigido and partes & set(PASTAS_RIGIDO) and not self._esta_permitido(caminho):
+                motivo = "modo rígido: programa rodando de Downloads/Temp falando com a rede"
+            if motivo:
+                self.bloquear_programa(caminho, motivo, pid=pid)
+                continue
+
+            pool = [r for r in remotos if r.rsplit(":", 1)[-1] in (lk.PORTAS_POOL | lk.PORTAS_BACKDOOR)]
+            if pool and (pid, pool[0]) not in self._avisados:
+                self._avisados.add((pid, pool[0]))
+                self.emitir("aviso", f"ATENÇÃO: {caminho.name} (PID {pid}) conectado em {pool[0]}, porta típica "
+                                     f"de pool de mineração ou de backdoor. Confira se é você.")
+
+    # ------------------------------------------------------------ vigia (laço)
+    def vigiar(self, parar: threading.Event) -> None:
+        self.snapshot()
+        self.emitir("ok", f"Vigia ligado. Olhando: {', '.join(str(p) for p in self.pastas + self.pastas_exec)}"
+                          f"{' + pendrives' if self.vigiar_pendrives else ''}.")
+        if self.rigido:
+            self.emitir("aviso", "Modo rígido LIGADO: programa novo rodando de Downloads/Temp perde a internet "
+                                 "(instaladores legítimos podem ser bloqueados).")
+        ultimo = 0.0
+        while not parar.is_set():
+            try:
+                self.ciclo_downloads()
+                self.ciclo_pendrives()
+                if time.time() - ultimo >= self.intervalo_conexoes:
+                    ultimo = time.time()
+                    self.ciclo_conexoes()
+            except Exception as e:  # noqa: BLE001  - o vigia não pode morrer por um erro isolado
+                self.emitir("aviso", f"Erro no vigia (continua rodando): {e}")
+            parar.wait(2.0)
+        self.emitir("info", "Vigia desligado.")
+
+    # ----------------------------------------------------------------- status
+    def resumo(self) -> str:
+        return (f"Administrador: {'sim' if e_admin() else 'não'}\n"
+                f"Isolamento total: {'LIGADO' if self.estado['isolado'] else 'desligado'}\n"
+                f"Proteção de entrada: {'LIGADA' if self.estado['entrada_protegida'] else 'desligada'}\n"
+                f"Programas bloqueados pelo vigia: {len(self.estado['bloqueados'])}\n"
+                f"Entradas na lista de permitidos: {len(self.permitidos())}")
+
+
+# ==================================================================== painel
+BG, PANEL, BORDA, ROXO = "#07030f", "#0d0620", "#8b5cf6", "#7c3aed"
+TEXTO, SUAVE = "#d8c8ff", "#b79cff"
+VERDE, VERMELHO, AMBAR = "#34d399", "#ff5c7a", "#ffb454"
+
+if tk is not None:
+    class Painel(tk.Toplevel):
+        """Janela do Escudo de Rede. Aberta pelo botão da interface (luar_katana_gui.py)."""
+
+        def __init__(self, master, standalone: bool = False):
+            super().__init__(master)
+            self.standalone = standalone
+            self.title("Luar Katana - Escudo de Rede")
+            self.geometry("760x640")
+            self.configure(bg=BG)
+            self.q: queue.Queue = queue.Queue()
+            self.parar = threading.Event()
+            self.thread_vigia: threading.Thread | None = None
+
+            self.var_quarentena = tk.BooleanVar(value=True)
+            self.var_rigido = tk.BooleanVar(value=False)
+            self.escudo = Escudo(lambda tag, txt: self.q.put((tag, txt)))
+
+            self._montar()
+            self.protocol("WM_DELETE_WINDOW", self.fechar)
+            self.after(100, self.poll)
+            self.atualizar_status()
+            if not IS_WIN:
+                self.escrever("aviso", "Sistema não é Windows: tudo roda em MODO SIMULAÇÃO (nada é aplicado).")
+            elif not e_admin():
+                self.escrever("ruim", "Você NÃO abriu como administrador. Feche e abra com 'Executar como "
+                                      "administrador' para o firewall funcionar.")
+
+        # ---- construção da tela
+        def botao(self, pai, texto, cmd, cor=ROXO):
+            return tk.Button(pai, text=texto, command=cmd, bg=cor, fg="white", relief="flat", bd=0,
+                             activebackground=BORDA, activeforeground="white", cursor="hand2",
+                             font=("Segoe UI", 10, "bold"), padx=10, pady=6)
+
+        def _montar(self):
+            tk.Label(self, text="Escudo de Rede", bg=BG, fg=TEXTO, font=("Segoe UI", 18, "bold")).pack(pady=(14, 0))
+            self.lbl_status = tk.Label(self, text="", bg=BG, fg=SUAVE, font=("Segoe UI", 9), justify="left")
+            self.lbl_status.pack(pady=4)
+
+            f1 = tk.LabelFrame(self, text=" Vigia ", bg=PANEL, fg=SUAVE, bd=1, relief="solid")
+            f1.pack(fill="x", padx=16, pady=6)
+            self.btn_vigia = self.botao(f1, "LIGAR VIGIA", self.alternar_vigia)
+            self.btn_vigia.pack(side="left", padx=8, pady=8)
+            for texto, var in (("Quarentena automática", self.var_quarentena), ("Modo rígido", self.var_rigido)):
+                tk.Checkbutton(f1, text=texto, variable=var, bg=PANEL, fg=TEXTO, selectcolor="#1a0d38",
+                               activebackground=PANEL, activeforeground=TEXTO).pack(side="left", padx=8)
+            self.botao(f1, "Limpar bloqueios", lambda: self.bg(self.escudo.limpar_bloqueios), "#2a1458").pack(side="right", padx=8)
+
+            f2 = tk.LabelFrame(self, text=" Rede ", bg=PANEL, fg=SUAVE, bd=1, relief="solid")
+            f2.pack(fill="x", padx=16, pady=6)
+            self.botao(f2, "ISOLAR (nada sai)", self.confirmar_isolar, "#b91c4a").pack(side="left", padx=8, pady=8)
+            self.botao(f2, "RESTAURAR REDE", lambda: self.bg(self.escudo.restaurar), "#15803d").pack(side="left", padx=8)
+            self.botao(f2, "Proteger entrada", self.confirmar_entrada).pack(side="left", padx=8)
+            self.botao(f2, "Liberar entrada", lambda: self.bg(self.escudo.liberar_entrada), "#2a1458").pack(side="left", padx=8)
+
+            f3 = tk.LabelFrame(self, text=" Programas permitidos no isolamento ", bg=PANEL, fg=SUAVE, bd=1, relief="solid")
+            f3.pack(fill="x", padx=16, pady=6)
+            self.lista = tk.Listbox(f3, height=4, bg="#0a0416", fg=TEXTO, selectbackground=ROXO, relief="flat",
+                                    highlightthickness=0, font=("Consolas", 9))
+            self.lista.pack(side="left", fill="x", expand=True, padx=8, pady=8)
+            col = tk.Frame(f3, bg=PANEL)
+            col.pack(side="right", padx=8)
+            self.botao(col, "+ Programa", self.add_programa, "#2a1458").pack(fill="x", pady=2)
+            self.botao(col, "+ Pasta", self.add_pasta, "#2a1458").pack(fill="x", pady=2)
+            self.botao(col, "Remover", self.rem_selecionado, "#2a1458").pack(fill="x", pady=2)
+
+            self.log = tk.Text(self, bg="#0a0416", fg=TEXTO, relief="flat", font=("Consolas", 9),
+                               highlightthickness=1, highlightbackground="#3a1d78", state="disabled", wrap="word")
+            for tag, cor in (("info", SUAVE), ("aviso", AMBAR), ("ruim", VERMELHO), ("ok", VERDE)):
+                self.log.tag_config(tag, foreground=cor)
+            self.log.pack(fill="both", expand=True, padx=16, pady=(6, 14))
+            self.recarregar_lista()
+
+        # ---- ações
+        def bg(self, fn):
+            threading.Thread(target=lambda: (fn(), self.q.put(("__status__", ""))), daemon=True).start()
+
+        def confirmar_isolar(self):
+            if messagebox.askyesno("Isolamento total", "Isso bloqueia TODA a saída de rede, exceto os programas da lista "
+                                   "de permitidos. Se a lista estiver vazia, nem o navegador terá internet.\n\n"
+                                   "Para desfazer use RESTAURAR REDE. Continuar?", parent=self):
+                self.bg(self.escudo.isolar)
+
+        def confirmar_entrada(self):
+            if messagebox.askyesno("Proteger entrada", "Isso bloqueia toda conexão que tente entrar no PC e fecha as "
+                                   "portas 23, 135, 139, 445, 3389 e 5900.\nCompartilhamento de arquivos/impressora e "
+                                   "acesso remoto ao seu PC deixam de funcionar.\n\nContinuar?", parent=self):
+                self.bg(self.escudo.proteger_entrada)
+
+        def alternar_vigia(self):
+            if self.thread_vigia and self.thread_vigia.is_alive():
+                self.parar.set()
+                self.btn_vigia.config(text="LIGAR VIGIA", bg=ROXO)
+                return
+            self.escudo.quarentena = self.var_quarentena.get()
+            self.escudo.rigido = self.var_rigido.get()
+            self.parar = threading.Event()
+            self.thread_vigia = threading.Thread(target=self.escudo.vigiar, args=(self.parar,), daemon=True)
+            self.thread_vigia.start()
+            self.btn_vigia.config(text="DESLIGAR VIGIA", bg="#b91c4a")
+
+        def add_programa(self):
+            p = filedialog.askopenfilename(parent=self, title="Escolha o programa (.exe)",
+                                           filetypes=[("Programas", "*.exe"), ("Todos", "*.*")])
+            if p:
+                self.escudo.adicionar_permitido(p)
+                self.recarregar_lista()
+
+        def add_pasta(self):
+            p = filedialog.askdirectory(parent=self, title="Escolha a pasta do jogo/programa")
+            if p:
+                self.escudo.adicionar_permitido(p)
+                self.recarregar_lista()
+
+        def rem_selecionado(self):
+            for i in reversed(self.lista.curselection()):
+                self.escudo.remover_permitido(self.lista.get(i))
+            self.recarregar_lista()
+
+        def recarregar_lista(self):
+            self.lista.delete(0, "end")
+            for e in self.escudo.permitidos():
+                self.lista.insert("end", e)
+
+        # ---- tela
+        def atualizar_status(self):
+            self.escudo.estado = self.escudo._carregar_estado()
+            self.lbl_status.config(text=self.escudo.resumo())
+
+        def escrever(self, tag, texto):
+            self.log.config(state="normal")
+            self.log.insert("end", f"{time.strftime('%H:%M:%S')}  {texto}\n", tag)
+            self.log.see("end")
+            self.log.config(state="disabled")
+
+        def poll(self):
+            try:
+                while True:
+                    tag, txt = self.q.get_nowait()
+                    if tag == "__status__":
+                        self.atualizar_status()
+                    else:
+                        self.escrever(tag, txt)
+            except queue.Empty:
+                pass
+            self.after(100, self.poll)
+
+        def fechar(self):
+            self.parar.set()
+            if self.standalone:
+                self.master.destroy()
+            else:
+                self.destroy()
+
+
+# ============================================================= linha de comando
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Luar Katana - Escudo de Rede")
+    ap.add_argument("--vigiar", action="store_true", help="liga o vigia no terminal")
+    ap.add_argument("--rigido", action="store_true", help="vigia em modo rígido")
+    ap.add_argument("--sem-quarentena", action="store_true", help="vigia só avisa e bloqueia, não move arquivos")
+    ap.add_argument("--permitir", metavar="CAMINHO", help="adiciona .exe ou pasta à lista de permitidos")
+    ap.add_argument("--isolar", action="store_true", help="isolamento total")
+    ap.add_argument("--restaurar", action="store_true", help="volta a rede ao normal")
+    ap.add_argument("--proteger-entrada", action="store_true", help="bloqueia entrada e portas de vermes")
+    ap.add_argument("--liberar-entrada", action="store_true", help="reabre as portas de entrada")
+    ap.add_argument("--limpar-bloqueios", action="store_true", help="remove os bloqueios do vigia")
+    ap.add_argument("--status", action="store_true")
+    ap.add_argument("--simular", action="store_true", help="só mostra os comandos, sem aplicar nada")
+    a = ap.parse_args()
+
+    cores = {"info": "", "ok": "\033[92m", "aviso": "\033[93m", "ruim": "\033[91m"}
+    imprimir = lambda tag, txt: print(f"{cores.get(tag, '')}[{tag}] {txt}\033[0m")
+    esc = Escudo(imprimir, simular=True if a.simular else None, quarentena=not a.sem_quarentena, rigido=a.rigido)
+
+    acao = False
+    if a.permitir:
+        esc.adicionar_permitido(a.permitir)
+        acao = True
+    if a.proteger_entrada:
+        esc.proteger_entrada()
+        acao = True
+    if a.liberar_entrada:
+        esc.liberar_entrada()
+        acao = True
+    if a.isolar:
+        esc.isolar()
+        acao = True
+    if a.restaurar:
+        esc.restaurar()
+        acao = True
+    if a.limpar_bloqueios:
+        esc.limpar_bloqueios()
+        acao = True
+    if a.status:
+        print(esc.resumo())
+        acao = True
+
+    if a.vigiar:
+        parar = threading.Event()
+        try:
+            esc.vigiar(parar)
+        except KeyboardInterrupt:
+            parar.set()
+            print("\nVigia encerrado.")
+        return 0
+    if acao:
+        return 0
+
+    if tk is None:
+        print("Interface gráfica indisponível (tkinter). Use --vigiar, --status ou --ajuda.")
+        return 1
+    raiz = tk.Tk()
+    raiz.withdraw()
+    Painel(raiz, standalone=True)
+    raiz.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
